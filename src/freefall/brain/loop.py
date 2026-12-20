@@ -337,17 +337,22 @@ class RunResult:
     failed_model: str = ""
 
 
+# Lines quote model and app text: an escape sequence in them could rewrite the
+# terminal or set the clipboard.
+_NO_CONTROLS = {c: "\ufffd" for c in (*range(0x20), *range(0x7F, 0xA0)) if chr(c) not in "\n\t"}
+
+
 class Printer:
     def __init__(self, clock: SessionClock, out: TextIO | None = None):
         self.clock = clock
         self.out = out or sys.stdout
 
     def __call__(self, msg: str) -> None:
-        self.out.write(f"[{self.clock.now():7.3f}] {msg}\n")
+        self.out.write(f"[{self.clock.now():7.3f}] {msg.translate(_NO_CONTROLS)}\n")
         self.out.flush()
 
     def raw(self, msg: str) -> None:
-        self.out.write(msg + "\n")
+        self.out.write(msg.translate(_NO_CONTROLS) + "\n")
         self.out.flush()
 
 
@@ -876,6 +881,11 @@ class Brain:
         (client.state `ax_focus`), as an element dict; None here."""
         return None
 
+    def keys_follow_pointer(self) -> bool:
+        """Keys go to the app last pointed at, so a move or scroll over
+        another app changes what Return submits."""
+        return False
+
     def _note_focus_moved(self) -> None:
         """A line that may have moved keyboard focus just ran: older focus
         reports from the client no longer count."""
@@ -932,6 +942,10 @@ class Brain:
             out += self._focused()
         targets = [e for e in out if e]
         # Planned state after this line.
+        if v in ("move", "scroll") and "x" in a and self.keys_follow_pointer():
+            if not keeps_app(cmd, self._hit(a["x"], a["y"]), focus_before, held):
+                self._client_stale = True
+                self._focus = None
         if v in ("move", "click", "double", "scroll") and "x" in a:
             self._pointer_at = (a["x"], a["y"])
         elif v == "drag":
@@ -1539,6 +1553,7 @@ class Brain:
                 "point is unavailable here: it needs FREEFALL_POINTER and a client with a target app. "
                 "Use click/move/scroll lines instead."
             )
+            self._refused_turn = True
             self._finish_timing(timing)
             return
         sub_index = 0
@@ -1584,6 +1599,9 @@ class Brain:
         self.confirmed.append(f"{cmd.raw} ({summary})")
         if result.status not in ("done", "pressed"):
             self.feedback.append(f"{cmd.raw} ended: {result.status} {result.detail}".strip())
+            # The lines after it were written for a click that did not happen:
+            # typing and Return would go to whatever had focus before.
+            self._refused_turn = True
         if result.status in ("error", "stopped"):
             timing.extra["error"] = f"point_{result.status}"
         self._log(
@@ -1937,16 +1955,18 @@ class Brain:
                     # the screen again with command feedback would waste a turn.
                     raise ProviderError("the planner returned no text")
                 elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
-                    # The reply stopped at the token limit in the middle of a
-                    # line: `click 640 300` cut to `click 640 3` is a valid
+                    # The reply stopped at the token limit, or its stream closed
+                    # early, in the middle of a line: `click 640 300` cut to `click 640 3` is a valid
                     # command the model never meant. The finished lines ran.
                     cut = parser.buffer.strip()
                     parser.buffer = ""
-                    self.print(f"reply cut at the token limit: {cut[:80]!r} did not run")
+                    dropped = getattr(self.provider.timing, "dropped", False)
+                    where = "when the connection closed" if dropped else "at the token limit"
+                    self.print(f"reply cut {where}: {cut[:80]!r} did not run")
                     self._log("reply_cut", turn=turn, raw=cut)
                     self.feedback.append(
-                        f"Your reply was cut off at the token limit, so its last line {cut[:80]!r} did not run. "
-                        "Resend that command, and keep replies shorter."
+                        f"Your reply was cut off {where}, so its last line {cut[:80]!r} did not run. "
+                        + ("Resend that command." if dropped else "Resend that command, and keep replies shorter.")
                     )
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)

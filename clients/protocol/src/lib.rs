@@ -9,6 +9,8 @@
 
 pub mod brain;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -341,6 +343,10 @@ pub struct SessionCreated {
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,
+    /// Host of each self-hosted model server the brain's jobs use, by vendor
+    /// (`ollama`: `gpu.example.com`). Absent from older brains.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub servers: BTreeMap<String, String>,
     /// The brain's answer to the owner proof: HMAC-SHA256(token,
     /// "freefall owner brain\n" + nonce). Absent when no proof was asked or
     /// the brain holds no token.

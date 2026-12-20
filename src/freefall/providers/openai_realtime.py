@@ -9,9 +9,9 @@ from dataclasses import asdict
 from urllib.parse import urlencode
 
 import certifi
-from websockets.asyncio.client import connect
 
 from ..config import ws_proxy
+from ._ws import connect
 from .base import ProviderError, StreamTiming
 from .openai_responses import image_part
 

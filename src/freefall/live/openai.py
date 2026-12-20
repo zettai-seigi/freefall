@@ -17,10 +17,10 @@ from typing import Any, AsyncIterator, Sequence
 from urllib.parse import urlencode
 
 import certifi
-from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from ..config import ws_proxy
+from ..providers._ws import connect
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage

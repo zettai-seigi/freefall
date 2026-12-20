@@ -26,7 +26,7 @@ from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
-from ..config import split_spec
+from ..config import self_hosted_hosts, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -489,6 +489,7 @@ class Session:
         self.platform = platform
         if data.get("app_notes") is False:
             self.app_notes = False
+        servers = self_hosted_hosts(self.cfg, self.cfg.provider, self.cfg.decider, self.cfg.stt)
         await self.emit(
             "session.created",
             session=self.id,
@@ -501,6 +502,9 @@ class Session:
             # Speech-to-text runs on this Mac (whisper-local): the app says
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
+            # Where a self-hosted model runs: the client cannot read this
+            # brain's config file, and must not call a remote server local.
+            **({"servers": servers} if servers else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )

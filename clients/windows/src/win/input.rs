@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{monitor, probe};
-use crate::background::{self, Msg};
+use crate::background::{self, Msg, Posted, Ups};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
 
@@ -35,6 +35,9 @@ pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+    /// Background mode: what its posted messages left down in the target.
+    posted_held: Held,
+    ups: Ups,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -83,21 +86,43 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+/// The target's window under a global point.
+fn window_at(x: f64, y: f64, target: TargetBinding) -> Result<(HWND, POINT), String> {
+    let screen = POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    };
+    // SAFETY: a plain query; the result is checked before use.
+    let h = unsafe { WindowFromPoint(screen) };
+    if !owned_by(h, target) {
+        return Err("off_target_window".into());
+    }
+    Ok((h, screen))
+}
+
+fn background(events: &[PlannedEvent], target: TargetBinding, ups: &mut Ups) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
+    // Every point first: a drag onto a covered end must not press the button.
+    for m in &msgs {
+        if let Msg::Mouse { x, y, .. } | Msg::Wheel { x, y, .. } = m {
+            window_at(*x, *y, target)?;
+        }
+    }
+    let mut post = |h: HWND, msg: u32, wparam: usize, lparam: isize| {
+        post(h, msg, wparam, lparam)?;
+        ups.track(Posted {
+            window: h.0 as isize,
+            msg,
+            wparam,
+            lparam,
+        });
+        Ok::<(), String>(())
+    };
     let mut focus: Option<HWND> = None;
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
-                let screen = POINT {
-                    x: x.floor() as i32,
-                    y: y.floor() as i32,
-                };
-                // SAFETY: plain queries; the result is checked before use.
-                let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
-                    return Err("off_target_window".into());
-                }
+                let (h, screen) = window_at(x, y, target)?;
                 let mut client = screen;
                 // SAFETY: valid window and out pointer.
                 unsafe {
@@ -106,15 +131,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
             }
             Msg::Wheel { msg, x, y, delta } => {
-                let screen = POINT {
-                    x: x.floor() as i32,
-                    y: y.floor() as i32,
-                };
-                // SAFETY: as above.
-                let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
-                    return Err("off_target_window".into());
-                }
+                let (h, screen) = window_at(x, y, target)?;
                 post(
                     h,
                     msg,
@@ -210,6 +227,34 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 }
 
 impl WinInput {
+    fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+        let done = background(events, target, &mut self.ups);
+        if done.is_err() {
+            let _ = self.release_posted();
+            return done;
+        }
+        for e in events {
+            self.posted_held.apply(e);
+        }
+        if self.ups.is_empty() {
+            self.posted_held.clear();
+        }
+        done
+    }
+
+    /// Let go of what Background mode left down in the target.
+    fn release_posted(&mut self) -> Result<Vec<String>, String> {
+        let names = self.posted_held.names();
+        self.posted_held.clear();
+        let mut failed = None;
+        for u in self.ups.take() {
+            if let Err(e) = post(HWND(u.window as *mut _), u.msg, u.wparam, u.lparam) {
+                failed = Some(e);
+            }
+        }
+        failed.map_or(Ok(names), Err)
+    }
+
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
@@ -287,14 +332,16 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
+            Mode::Background => self.background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
     }
 
     fn held(&self) -> Vec<String> {
-        self.held.names()
+        let mut names = self.held.names();
+        names.extend(self.posted_held.names());
+        names
     }
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
@@ -310,10 +357,13 @@ type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> V
 
 impl WinInput {
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
+        // Both, even when the first fails.
+        let posted = self.release_posted();
         if self.held.is_empty() {
-            return Ok(Vec::new());
+            return posted;
         }
-        let names = self.held.names();
+        let mut names = self.held.names();
+        names.extend(posted.unwrap_or_default());
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_release(front_layout);
         let records = records_for(&self.held, screen, &layout_fn(layout));

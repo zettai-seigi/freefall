@@ -394,9 +394,10 @@ def test_point_without_a_pointer_feeds_back_and_runs_nothing():
 
 def test_pointer_lines_cannot_nest_a_point():
     pointer = ScriptedPointer(['point "again"'])
-    brain, backend, _ = brain_with(pointer, 'point "Click OK"\ndone "ok"\n')
+    # The point failed, so the turn's `done` does not count: the planner is asked again.
+    brain, backend, provider = brain_with(pointer, ['point "Click OK"\ndone "ok"\n', 'done "ok"\n'])
     asyncio.run(brain.run("t"))
-    assert backend.posted == [] and len(pointer.calls) == 1
+    assert backend.posted == [] and len(pointer.calls) == 1 and len(provider.calls) == 2
 
 
 def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
@@ -618,14 +619,14 @@ def test_mcp_point_tool_quotes_the_instruction():
     [("ws://127.0.0.1:8770/ws", None), ("ws://[::1]:8770/ws", None), ("wss://gpu.example.net/ws", True)],
 )
 def test_a_remote_dexter_server_goes_through_the_system_proxy(monkeypatch, url, proxy):
-    import websockets.asyncio.client
+    from freefall.providers import _ws
 
     seen = {}
 
     async def connect(uri, **kwargs):
         seen.update(kwargs, uri=uri)
 
-    monkeypatch.setattr(websockets.asyncio.client, "connect", connect)
+    monkeypatch.setattr(_ws, "connect", connect)
     asyncio.run(DexterPointer(url)._open())
     assert seen["uri"] == url and seen["proxy"] is proxy
 

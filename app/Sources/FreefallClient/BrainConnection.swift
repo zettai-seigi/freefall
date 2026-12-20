@@ -2,7 +2,8 @@ import Foundation
 import FreefallCore
 
 /// One WebSocket to the brain (`/v1/session`). Text frames are JSON
-/// envelopes, binary frames are media. Callbacks arrive on the main queue.
+/// envelopes, binary frames are media. Callbacks arrive on the main queue,
+/// where all state here is read and written. Used once: `close()` is final.
 public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public let url: URL
     public var onEvent: ((Envelope) -> Void)?
@@ -10,7 +11,7 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public var onOpen: (() -> Void)?
     public var onClose: ((String) -> Void)?
     var task: URLSessionWebSocketTask?
-    lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+    lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
     public private(set) var isOpen = false
     public private(set) var sentFrames = 0
     public private(set) var sentEvents = 0
@@ -28,6 +29,8 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public func close() {
         task?.cancel(with: .normalClosure, reason: nil)
         isOpen = false
+        // A URLSession keeps its delegate (this object) until it is invalidated.
+        session.finishTasksAndInvalidate()
     }
 
     /// Tests read outgoing events here (no socket needed).

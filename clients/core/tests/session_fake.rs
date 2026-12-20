@@ -956,6 +956,41 @@ fn off_target_session(client: &str, mode: Mode, error: &'static str) -> (Client<
 }
 
 #[test]
+fn the_same_button_in_another_dialog_is_stale() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let dialog = |title: &str| {
+        let mut d = button(title, [100, 100, 300, 200], true);
+        d.role = "group".into();
+        d.dialog = true;
+        d.children = vec![button("OK", [200, 200, 60, 20], true)];
+        d
+    };
+    h.tree.borrow_mut().push(dialog("Save changes?"));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let table = brain.expect("ax.elements");
+    let ok = table["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "OK")
+        .unwrap()
+        .clone();
+    assert!(ok["dialog"].as_str().unwrap().contains("Save"));
+    let press = |id: &str| {
+        json!([{"cmd_id": id, "line": format!("press #{}", ok["n"]), "frame_seq": 1, "mode": "background",
+                "element": {"table": table["table"], "n": ok["n"]}}])
+    };
+    // The gate judged the OK of "Save changes?"; this one deletes.
+    *h.tree.borrow_mut() = vec![dialog("Delete all files?")];
+    assert_eq!(command(&mut brain, &mut c, press("c1"))[0]["error"], "stale_target");
+    assert!(h.acted.borrow().is_empty());
+    *h.tree.borrow_mut() = vec![dialog("Save changes?")];
+    assert_eq!(command(&mut brain, &mut c, press("c2"))[0]["ok"], true);
+}
+
+#[test]
 fn background_off_target_window_refusals_get_distinct_local_hints() {
     let (mut c, mut brain, h) = off_target_session("freefall-windows/0.1", Mode::Background, "off_target_window");
     let bg = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"});

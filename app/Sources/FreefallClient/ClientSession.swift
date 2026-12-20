@@ -326,6 +326,7 @@ public final class ClientSession {
         halt(nack: nil)
         appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
+        if let o = screenObserver { NotificationCenter.default.removeObserver(o); screenObserver = nil }
         capturing = true  // no more retries
         capturer?.stop()
         // Electron apps and browsers asked for their accessibility tree go
@@ -408,7 +409,22 @@ public final class ClientSession {
         return c
     }
 
+    var screenObserver: NSObjectProtocol?
+
+    /// Displays were added, removed, moved or resized: a point in a frame
+    /// sent before maps to another place now, so those frames no longer map.
+    func displaysChanged() {
+        frames.removeAll()
+        latest = nil
+    }
+
     func startCapture() {
+        if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                                    object: nil, queue: .main) { [weak self] _ in
+                self?.displaysChanged()
+            }
+        }
         let c = newCapturer()
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onHold = { [weak self] why, since in
@@ -841,6 +857,7 @@ public final class ClientSession {
         let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
         let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
                                                hasTarget: config.isPrivate, targetPID: targetPID)
+        let keysPID = executor.targetPID(at: nil, wait: false)
         // What Space or Return would press, for the brain's safety gate: read
         // only from the app AX may read (the target, else the frontmost app),
         // off the main thread so an app that hangs cannot stall the client;
@@ -850,7 +867,12 @@ public final class ClientSession {
         // command may have made stale, however late the read arrives.
         if AXPermission.trusted, !readingFocus {
             readingFocus = true
-            let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+            // Without a target, Background keys go to the app last acted on,
+            // which need not be in front: report the focus they would reach.
+            var app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+            if config.mode == .background, config.targetApp == nil {
+                app = keysPID.flatMap { NSRunningApplication(processIdentifier: $0) }
+            }
             let after = lastRanCmd
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let f = AXSearch.focus(of: app)
@@ -871,7 +893,7 @@ public final class ClientSession {
         s.frontmost_bundle = Self.reportedBundle(
             Self.reportedFrontmost(name: front?.bundleIdentifier, pid: front?.processIdentifier,
                                    hasTarget: config.isPrivate, targetPID: targetPID),
-            frontPID: front?.processIdentifier, keysPID: executor.targetPID(at: nil))
+            frontPID: front?.processIdentifier, keysPID: keysPID)
         s.frames_held = framesHeld?.why.rawValue
         s.frames_held_since = framesHeld?.since
         // Only on change, and the pointer only coarsely, to keep traffic low.
@@ -1376,8 +1398,12 @@ public final class ClientSession {
         inFlight = nil
         busy = false
         generation = UUID()
+        // The command running now stops at its next event; everything queued
+        // behind it has the old generation and never starts.
+        executor.requestStop()
         let released = work.sync {
             simulation.releaseAll()
+            defer { executor.resume() }
             return executor.releaseAll()
         }
         guard let scope else { return }

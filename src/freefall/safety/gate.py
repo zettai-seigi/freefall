@@ -189,9 +189,19 @@ _REMOTE_SCRIPT = (
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
+# rm with a recursive and a force flag in any order and spelling (`rm -r -f`,
+# `rm --recursive --force x`, `rm x -v -rf`), within one command and up to the
+# next rm (so one start never runs over the next).
+_RM_ARGS = r"(?:(?!\brm\b)[^;&|\r\n])*?\s-"
+_RM_FLAG_END = r"(?=[\s;&|)\"'`]|$)"
+_RM_FORCED = (
+    r"(?<![\w-])rm(?=\s)"
+    rf"(?={_RM_ARGS}(?:[dfipvwx]*+r[dfiprvwx]*+|-r[a-z]*+){_RM_FLAG_END})"
+    rf"(?={_RM_ARGS}(?:[diprvwx]*+f[dfiprvwx]*+|-f[a-z]*+){_RM_FLAG_END})"
+)
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
+    rf"{_RM_FORCED}|{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I | re.M,
 )
 # Match command positions (including shell wrappers and pipelines) instead

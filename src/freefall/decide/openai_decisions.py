@@ -7,7 +7,8 @@ import httpx
 
 from ..providers._http import client
 from ..providers.openai_responses import image_part
-from .structured import answers, levels, validate
+from .base import MalformedDecision
+from .structured import answers, levels, refused, validate
 
 
 def question(q):
@@ -49,8 +50,13 @@ class OpenAIDecisions:
             headers={"Authorization": f"Bearer {key}"},
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
+        if refused(response.status_code):
+            raise MalformedDecision(f"OpenAI Decisions answered HTTP {response.status_code}")
         response.raise_for_status()
-        return answers(questions, response.json()["answers"], self.name, start)
+        try:
+            return answers(questions, response.json()["answers"], self.name, start)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise MalformedDecision("OpenAI Decisions sent no usable answers") from None
 
 
 def create(model, config):

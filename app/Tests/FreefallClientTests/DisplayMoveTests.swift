@@ -132,6 +132,39 @@ import Testing
         #expect(box.frames.isEmpty)
     }
 
+    /// Displays rearranged while capturing: the same display now starts
+    /// somewhere else, so the password mask and clicks would land off target.
+    @Test func aRearrangedDisplayDropsFramesUntilTheGeometryIsNew() throws {
+        let (c, box) = try capturer()
+        try frame(c)
+        #expect(box.frames.count == 1)
+        var moved = Self.first
+        moved.x += 500
+        box.windows = [(Self.onFirst.x + 500, Self.onFirst.y, Self.onFirst.w, Self.onFirst.h)]
+        c.displays = { [moved, Self.second] }
+        c.displayNow = { $0 == moved.id ? moved : nil }
+        try frame(c)
+        try frame(c)
+        #expect(box.frames.count == 1 && box.requests == [1])  // dropped; asked once
+        try answer(box, ScreenCapturer.DisplayMove(full: moved, area: moved, filter: nil))
+        drain(c)
+        try frame(c)
+        #expect(box.frames.count == 2 && box.frames[1].display == moved && box.frames[1].windows == 1)
+    }
+
+    /// A change seen while frames are held is still news when they flow again.
+    @Test func aChangeInAHeldFrameIsReportedLater() throws {
+        let (c, box) = try capturer()
+        c.secureFields = { _ in .hold(.noAccess) }
+        try frame(c)
+        #expect(box.frames.isEmpty)
+        c.secureFields = { _ in .mask([]) }
+        try frame(c)
+        #expect(box.frames.count == 1 && box.frames[0].changedRect == [0, 0, 160, 120])
+        try frame(c)
+        #expect(box.frames.count == 2 && box.frames[1].changedRect == [])
+    }
+
     @Test func onlyAWholeMoveToOneDisplayCounts() {
         func moved(_ windows: [Window]) -> UInt32? {
             ScreenCapturer.movedDisplay(from: 1, displays: [Self.first, Self.second], windows: windows)

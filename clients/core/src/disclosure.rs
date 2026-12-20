@@ -146,6 +146,16 @@ pub fn env_base_url(vendor: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// A self-hosted vendor's address: the host the brain reported, which also
+/// covers its config file, else (an older brain) this environment's variable.
+pub fn base_url(created: &SessionCreated) -> impl Fn(&str) -> Option<String> {
+    let servers = created.servers.clone();
+    move |vendor| match servers.get(vendor) {
+        Some(host) => Some(format!("http://{host}")),
+        None => env_base_url(vendor),
+    }
+}
+
 /// Who receives what: each hosted service with the brain's jobs that send
 /// to it, in the order planner, safety check, speech-to-text.
 fn recipients_with_jobs(
@@ -220,6 +230,7 @@ mod tests {
             decider: Some(decider.into()),
             stt: Some(stt.into()),
             voice_local: Some(voice_local),
+            servers: Default::default(),
             owner_proof: None,
         }
     }
@@ -315,6 +326,17 @@ mod tests {
             recipient("openai-compatible:x", &none).as_deref(),
             Some("the OpenAI-compatible server set in the brain's config")
         );
+    }
+
+    #[test]
+    fn a_server_from_the_brains_config_file_is_named() {
+        let mut c = created("ollama:qwen3-vl", "local", "off", false);
+        c.servers.insert("ollama".into(), "gpu.example.com".into());
+        assert_eq!(recipients(&c, &base_url(&c)), ["the Ollama server at gpu.example.com"]);
+        for local in ["127.0.0.1", "localhost", "[::1]"] {
+            c.servers.insert("ollama".into(), local.into());
+            assert!(recipients(&c, &base_url(&c)).is_empty(), "{local}");
+        }
     }
 
     #[test]

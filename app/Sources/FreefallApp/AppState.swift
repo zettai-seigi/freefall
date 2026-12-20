@@ -560,6 +560,9 @@ final class AppState: ObservableObject {
     /// Mac). A brain the app did not start can use other companies than the
     /// settings say, so the disclosure names these too (public #1250).
     @Published var brainReportsSpecs: [String] = []
+    /// Where the connected brain says its self-hosted models run
+    /// (`session.created.servers`), which its own config file may set.
+    @Published var brainReportsServers: [String: String] = [:]
 
     /// True only when the connected brain reported that the voice stays on
     /// this Mac: what the disclosure says, and what drops the Live model's
@@ -584,7 +587,9 @@ final class AppState: ObservableObject {
                               openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
                               brainSpecs: brainReportsSpecs,
-                              baseURL: { self.brainBaseURL(vendor: $0) })
+                              baseURL: { vendor in
+                                  self.brainReportsServers[vendor].map { "http://\($0)" } ?? self.brainBaseURL(vendor: vendor)
+                              })
     }
 
     /// Where the Local (Ollama) model runs, as the brain will read it.
@@ -745,6 +750,7 @@ final class AppState: ObservableObject {
         session = nil
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
+        brainReportsServers = [:]
         brainReportsDecider = nil
         // Nothing is captured or sent before the user accepted the disclosure.
         // The first look is the one exception: it captures nothing, its brain
@@ -949,6 +955,7 @@ final class AppState: ObservableObject {
             self.brainSession = created.session
             self.brainReportsVoiceLocal = created.voice_local
             self.brainReportsDecider = created.decider
+            self.brainReportsServers = created.servers ?? [:]
             // An older brain reports its planner and checker but not `stt`:
             // its speech-to-text is named as unknown unless the voice stays here.
             let reportsJobs = created.provider != nil || created.decider != nil

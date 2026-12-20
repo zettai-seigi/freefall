@@ -253,6 +253,69 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         return destination
     }
 
+    // MARK: Display changes
+
+    /// A display's geometry now; nil when not known (no stream yet, or it is
+    /// gone). Replaceable in tests.
+    lazy var displayNow: (UInt32) -> DisplayGeometry? = { [weak self] id in
+        guard self?.stream != nil else { return nil }
+        return Displays.geometry(for: id)
+    }
+    var lastRelayout: Double = -1
+
+    /// Point the running stream at its display again after the display moved
+    /// or changed size, then answer with the new geometry, or nil when it
+    /// could not. Replaceable in tests.
+    lazy var relayout: (UInt32, ProcessIdentity?, @escaping (DisplayMove?) -> Void) -> Void = { [weak self] id, bound, done in
+        guard let self else { return done(nil) }
+        if let bound { return self.retarget(id, bound, done) }
+        guard self.options.mode == .screen, let s = self.stream else { return done(nil) }
+        let includeOwn = self.options.includeOwnWindows
+        Task {
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+                  let d = content.displays.first(where: { $0.displayID == id }) else { return done(nil) }
+            let full = Displays.geometry(for: id)
+            let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: ProcessInfo.processInfo.processIdentifier)
+            do {
+                try await s.updateContentFilter(filter)
+                try await s.updateConfiguration(self.configuration(for: full, full: full))
+            } catch {
+                return done(nil)
+            }
+            done(DisplayMove(full: full, area: full, filter: filter))
+        }
+    }
+
+    /// The captured display moved or changed size (displays rearranged,
+    /// another resolution): the password mask and clicks would land where
+    /// things were. Every frame is dropped until the stream and the geometry
+    /// are the new ones; a failed update is tried again a second later.
+    /// Returns true while that lasts. Runs on the capture queue.
+    func followLayout() -> Bool {
+        guard let now = displayNow(fullDisplay.id), now != fullDisplay else { return false }
+        guard !regionPending, lastRelayout < 0 || clock.now() - lastRelayout >= 1 else { return true }
+        lastRelayout = clock.now()
+        onLog?("capture display \(fullDisplay.id) changed: \(Self.describe(fullDisplay)) -> \(Self.describe(now))")
+        regionPending = true
+        filterGeneration &+= 1
+        relayout(fullDisplay.id, bound) { [weak self] move in
+            guard let self else { return }
+            let applied = mach_absolute_time()
+            self.queue.async {
+                self.regionPending = false
+                guard let move, !self.stopped else { return }
+                self.fullDisplay = move.full
+                self.display = move.area
+                if let filter = move.filter { self.snapshotFilter = filter }
+                self.filterGeneration &+= 1
+                self.regionSince = applied
+                self.gate.reset()
+                self.lastRelayout = -1
+            }
+        }
+        return true
+    }
+
     // MARK: Display moves (public #844)
 
     /// A finished move: the new display, the area frames show, and the filter now on the stream.
@@ -440,7 +503,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                                                               queue: .main) { [weak self] _ in
             guard let self, let s = self.stream else { return }
             Task {
-                guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+                      let d = content.displays.first(where: { $0.displayID == d.displayID })
                 else { return }
                 let me = ProcessInfo.processInfo.processIdentifier
                 let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me)
@@ -583,14 +647,19 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:
     /// a complete frame.
     func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?) {
+        if followLayout() { return }
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
         guard let area = geometry(of: pb, displayTime: displayTime) else { return }
         // Only complete frames carry new pixels; idle/blank/suspended do not.
         if let status, status != .complete {
             if status != .idle { return }
-            heartbeatIfDue(pb, area: area, captured: captured)
-            return
+            // Without a baseline (the last change never went out) an idle
+            // picture is news too: handled like a complete frame below.
+            if gate.last != nil {
+                heartbeatIfDue(pb, area: area, captured: captured)
+                return
+            }
         }
         framesSeen += 1
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
@@ -603,39 +672,43 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let changed = gate.feed(grid, width: w, height: h)
         if changed != nil || clock.now() - lastSent >= options.heartbeat {
             // An empty rect marks a heartbeat: same picture, nothing to re-check.
-            emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured)
+            // Held or dropped: the next frame that goes out must not call
+            // this change already seen.
+            if !emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured) { gate.reset() }
         }
     }
 
     func heartbeatIfDue(_ pb: CVPixelBuffer, area: DisplayGeometry, captured: Double? = nil) {
         guard clock.now() - lastSent >= options.heartbeat else { return }
-        emit(pb, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), changed: [], area: area, captured: captured)
+        _ = emit(pb, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), changed: [], area: area, captured: captured)
     }
 
-    func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil) {
-        guard !stopped else { return }
+    /// False when the frame did not go out.
+    func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil) -> Bool {
+        guard !stopped else { return false }
         let jpeg: Data?
         var windows: Int?
         if options.guardsFrames {
             // Private mode: only while the bound process instance is
             // alive, and only the pixels inside its own window rectangles,
             // whatever the capture filter returned. No window here: send nothing.
-            guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
+            guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return false }
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
             guard let out = Self.maskedJPEG(image, windows: appWindows(id.pid),
                                             width: width, height: height, area: area, quality: options.jpegQuality, context: ci)
-            else { return }
+            else { return false }
             windows = out.windows
             jpeg = out.jpeg
             // The process may have exited while encoding: drop the frame.
-            guard boundAlive(id) else { return }
+            guard boundAlive(id) else { return false }
         } else {
-            guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
+            guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return false }
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
             jpeg = Self.jpeg(image, quality: options.jpegQuality, context: ci)
         }
-        guard let jpeg, !stopped else { return }
+        guard let jpeg, !stopped else { return false }
         send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured)
+        return true
     }
 
     /// True while the bound process still runs under its pid. Once it exits

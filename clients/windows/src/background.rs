@@ -148,6 +148,63 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
     Ok(out)
 }
 
+/// A message as it was posted to `window`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Posted {
+    pub window: isize,
+    pub msg: u32,
+    pub wparam: usize,
+    pub lparam: isize,
+}
+
+/// The messages that let go of what posted messages left down. A button goes
+/// up where it went down, as `Held::let_go_events` does.
+#[derive(Debug, Default)]
+pub struct Ups(Vec<Posted>);
+
+impl Ups {
+    /// One message that went out.
+    pub fn track(&mut self, p: Posted) {
+        let up = match p.msg {
+            WM_LBUTTONDOWN => WM_LBUTTONUP,
+            WM_RBUTTONDOWN => WM_RBUTTONUP,
+            WM_MBUTTONDOWN => WM_MBUTTONUP,
+            WM_KEYDOWN => WM_KEYUP,
+            WM_KEYUP => return self.0.retain(|u| u.msg != WM_KEYUP || u.wparam != p.wparam),
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => return self.0.retain(|u| u.msg != p.msg),
+            _ => return,
+        };
+        let up = if up == WM_KEYUP {
+            Posted {
+                msg: up,
+                lparam: p.lparam | KEY_UP_BITS,
+                ..p
+            }
+        } else {
+            Posted {
+                msg: up,
+                wparam: 0,
+                ..p
+            }
+        };
+        if !self.0.iter().any(|u| u.msg == up.msg && u.wparam == up.wparam) {
+            self.0.push(up);
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Forget and return them, last down first.
+    pub fn take(&mut self) -> Vec<Posted> {
+        let mut ups = std::mem::take(&mut self.0);
+        ups.reverse();
+        ups
+    }
+}
+
+/// The previous-state and transition bits of a WM_KEYUP lParam.
+const KEY_UP_BITS: isize = ((1u32 << 30) | (1 << 31)) as i32 as isize;
+
 /// lParam of a WM_KEYDOWN or WM_KEYUP: repeat count 1, the scan code, and
 /// for key up the previous-state and transition bits.
 pub fn key_lparam(msg: u32, scan: u32, extended: bool) -> isize {
@@ -169,6 +226,35 @@ pub fn point_lparam(x: i32, y: i32) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_posted_down_is_let_go_where_it_went_down() {
+        let at = |msg, wparam, lparam| Posted {
+            window: 9,
+            msg,
+            wparam,
+            lparam,
+        };
+        let mut ups = Ups::default();
+        // A drag whose end point was refused: only the down went out.
+        ups.track(at(WM_LBUTTONDOWN, MK_LBUTTON, point_lparam(10, 20)));
+        // `hold a`.
+        ups.track(at(WM_KEYDOWN, 65, key_lparam(WM_KEYDOWN, 30, false)));
+        assert_eq!(
+            ups.take(),
+            [
+                at(WM_KEYUP, 65, key_lparam(WM_KEYUP, 30, false)),
+                at(WM_LBUTTONUP, 0, point_lparam(10, 20)),
+            ]
+        );
+        assert!(ups.is_empty());
+        // A whole click or key press leaves nothing down.
+        for (down, up, w) in [(WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON), (WM_KEYDOWN, WM_KEYUP, 65)] {
+            ups.track(at(down, w, 1));
+            ups.track(at(up, if up == WM_KEYUP { w } else { 0 }, 1));
+            assert!(ups.is_empty());
+        }
+    }
 
     #[test]
     fn a_click_is_down_and_up_at_the_planned_point() {

@@ -3,8 +3,8 @@
 import json
 from time import perf_counter
 
-from ..providers.base import Message, Provider
-from .base import Answer, Question
+from ..providers.base import Message, Provider, ProviderError
+from .base import Answer, MalformedDecision, Question
 
 
 def validate(questions):
@@ -19,58 +19,64 @@ def validate(questions):
             raise ValueError("Provide 2 to 10 score levels")
 
 
+def refused(status):
+    """An HTTP status that answers "no" to this request. 408, 429 and 5xx mean
+    the backend is busy or down: a failed decider, not an answer."""
+    return 400 <= status < 500 and status not in (408, 429)
+
+
 def levels(q):
     return [f"Level {i} on a scale from 0 to {(q.levels or 5) - 1}" for i in range(q.levels or 5)]
 
 
 def number(value, maximum=1):
     if type(value) not in (float, int) or not 0 <= value <= maximum:
-        raise ValueError("Invalid decision value")
+        raise MalformedDecision("Invalid decision value")
     return float(value)
 
 
 def _field(row, key):
-    """One required field of an answer row, as a ValueError when missing."""
+    """One required field of an answer row, as a MalformedDecision when missing."""
     if not isinstance(row, dict):
-        raise ValueError("Invalid decision answer")
+        raise MalformedDecision("Invalid decision answer")
     try:
         return row[key]
     except KeyError:
-        raise ValueError(f"Missing {key} in decision answer") from None
+        raise MalformedDecision(f"Missing {key} in decision answer") from None
 
 
 def _rows(raw):
-    """The answers list of a model reply, as a ValueError when malformed."""
+    """The answers list of a model reply, as a MalformedDecision when malformed."""
     try:
         rows = json.loads(raw)["answers"]
     except (ValueError, TypeError, KeyError, RecursionError):
-        raise ValueError("Decision reply is not a JSON answers object") from None
+        raise MalformedDecision("Decision reply is not a JSON answers object") from None
     if not isinstance(rows, list):
-        raise ValueError("Decision answers must be a list")
+        raise MalformedDecision("Decision answers must be a list")
     return rows
 
 
 def answers(questions, rows, backend, start):
     if not isinstance(rows, (list, tuple)):
-        raise ValueError("Decision answers must be a list")
+        raise MalformedDecision("Decision answers must be a list")
     if any(not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows):
-        raise ValueError("Invalid decision answer")
+        raise MalformedDecision("Invalid decision answer")
     by_name = {row["name"]: row for row in rows}
     if len(rows) != len(questions) or set(by_name) != {q.name for q in questions}:
-        raise ValueError("Incomplete or duplicate decision answers")
+        raise MalformedDecision("Incomplete or duplicate decision answers")
     elapsed = (perf_counter() - start) * 1000
     result = []
     for q in questions:
         row = by_name[q.name]
         if row.get("type", q.kind) != q.kind:
-            raise ValueError(f"Refusal or wrong type for {q.name}")
+            raise MalformedDecision(f"Refusal or wrong type for {q.name}")
         answer = Answer(q.name, q.kind, backend=backend, latency_ms=elapsed)
         if q.kind == "predicate":
             answer.probability = number(_field(row, "probability"))
         elif q.kind == "choice":
             choice = _field(row, "choice")
             if choice not in q.options:
-                raise ValueError("Unknown choice")
+                raise MalformedDecision("Unknown choice")
             answer.choice = choice
         else:
             answer.score = number(_field(row, "score"), (q.levels or 5) - 1)
@@ -80,11 +86,11 @@ def answers(questions, rows, backend, start):
                 try:
                     probs = {str(p["value"]): p["probability"] for p in probs}
                 except (KeyError, TypeError):
-                    raise ValueError("Invalid probabilities") from None
+                    raise MalformedDecision("Invalid probabilities") from None
             if not isinstance(probs, dict):
-                raise ValueError("Invalid probabilities")
+                raise MalformedDecision("Invalid probabilities")
             if q.kind == "choice" and set(probs) != set(q.options):
-                raise ValueError("Invalid choice probabilities")
+                raise MalformedDecision("Invalid choice probabilities")
             answer.probabilities = {str(k): number(v) for k, v in probs.items()}
         if row.get("confidence") is not None:
             answer.confidence = number(row["confidence"])
@@ -124,10 +130,17 @@ class StructuredDecider:
             ],
         }
         messages = [Message("system", _PROMPT), Message("user", json.dumps(payload))]
-        chunks = [
-            chunk
-            async for chunk in self.provider.stream(messages, images=images, max_tokens=max(800, 128 * len(questions)))
-        ]
+        try:
+            chunks = [
+                chunk
+                async for chunk in self.provider.stream(
+                    messages, images=images, max_tokens=max(800, 128 * len(questions))
+                )
+            ]
+        except ProviderError as exc:
+            if exc.status is not None and refused(exc.status):
+                raise MalformedDecision(f"{self.name} answered HTTP {exc.status}") from None
+            raise
         raw = "".join(chunks).strip()
         if raw.startswith("```") and raw.endswith("```"):
             raw = raw[3:-3].removeprefix("json").strip()

@@ -21,11 +21,11 @@ from typing import Any, AsyncIterator, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
 import certifi
-from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from ..config import ws_proxy
 from ..redact import redact
+from ._ws import connect
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 DEFAULT_MODEL = "gemini-4-live"

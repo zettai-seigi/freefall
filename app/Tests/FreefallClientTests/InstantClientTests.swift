@@ -147,6 +147,12 @@ import Testing
         e.launchWait = 0.1
         #expect(e.execute(.open(target: "Safari"), mapping: nil).ok && e.lastPID == nil)
         #expect(e.launchingPath == "/Applications/Safari.app" && e.targetPID(at: nil) == nil)
+        // The main thread asks without waiting (`launchWait` froze Esc twice).
+        e.launchWait = 30
+        let asked = Date()
+        #expect(e.targetPID(at: nil, wait: false) == nil && Date().timeIntervalSince(asked) < 5)
+        #expect(e.launchingPath == "/Applications/Safari.app")
+        e.launchWait = 0.1
         // Dry-run and drive never retarget this way.
         for mode in [InputMode.dryRun, .drive] {
             let other = executor(mode, opens: opens)

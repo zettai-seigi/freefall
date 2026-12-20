@@ -386,7 +386,7 @@ impl X11Capture {
             // Created after the redirect: the server's seed copy is never
             // reported, only drawing that happens from now on.
             let damage = c.generate_id().map_err(e)?;
-            c.damage_create(damage, w.frame, damage::ReportLevel::BOUNDING_BOX)
+            c.damage_create(damage, w.frame, damage::ReportLevel::DELTA_RECTANGLES)
                 .map_err(e)?;
             c.clear_area(true, w.id, 0, 0, 0, 0).map_err(e)?;
             self.redirected.borrow_mut().insert(w.frame, damage);
@@ -413,7 +413,7 @@ impl X11Capture {
                             d.area.height as i32,
                         ],
                     );
-                    // Re-arm: with a bounding-box level the next report comes only after a subtract.
+                    // Re-arm: an area already reported is reported again only after a subtract.
                     let _ = self.x.conn.damage_subtract(d.damage, x11rb::NONE, x11rb::NONE);
                 }
                 Event::MapNotify(m) => paint.on_map_change(m.window),

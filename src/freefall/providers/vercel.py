@@ -39,6 +39,14 @@ def _arg(value: Any) -> str:
     return quote(str(value))
 
 
+def _complete(arguments: str) -> bool:
+    """Whether streamed tool arguments arrived whole (a JSON object)."""
+    try:
+        return isinstance(json.loads(arguments), dict)
+    except json.JSONDecodeError:
+        return False
+
+
 def tool_call_line(name: str, arguments: str, tools: Sequence[ToolSpec] = ()) -> str:
     """One command line for a function call: the verb, then its arguments in
     the order the tool declares them (numbers bare, text quoted)."""
@@ -121,13 +129,18 @@ class VercelProvider(OpenAICompatibleProvider):
                     fn = tc.get("function") or {}
                     slot["name"] += fn.get("name") or ""
                     slot["arguments"] += fn.get("arguments") or ""
+                if choice.get("finish_reason"):
+                    self.timing.ended = True
                 if choice.get("finish_reason") == "length":
                     self.timing.truncated = True
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+        self.timing.check_end()
         for _, call in sorted(calls.items()):
+            if self.timing.truncated and not _complete(call["arguments"]):
+                continue  # cut in the middle: never run a call with arguments missing
             if call["name"]:
                 self.timing.mark_token()
                 yield "\n" + tool_call_line(call["name"], call["arguments"], tools) + "\n"

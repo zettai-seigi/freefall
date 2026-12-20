@@ -131,24 +131,35 @@ struct Paint {
     client: [i32; 4],
     /// Frame size when tracking started, then from the last ConfigureNotify.
     size: [i32; 2],
-    /// Bounding box of the damage reported since the last reset.
-    covered: Option<[i32; 4]>,
+    /// The parts of the client area no damage has covered since the last
+    /// reset. Not a bounding box of the damage: two repainted corners would
+    /// then count for the middle, which still shows the windows on top.
+    missing: Vec<[i32; 4]>,
     painted: bool,
 }
 
-fn union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
-    let x1 = a[0].min(b[0]);
-    let y1 = a[1].min(b[1]);
-    let x2 = (a[0] + a[2]).max(b[0] + b[2]);
-    let y2 = (a[1] + a[3]).max(b[1] + b[3]);
-    [x1, y1, x2 - x1, y2 - y1]
-}
+/// More unpainted pieces than this: start over and wait for a larger repaint.
+const MAX_PIECES: usize = 1024;
 
-fn contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
-    outer[0] <= inner[0]
-        && outer[1] <= inner[1]
-        && outer[0] + outer[2] >= inner[0] + inner[2]
-        && outer[1] + outer[3] >= inner[1] + inner[3]
+/// `a` without `b`: up to four rectangles (above, below, left, right).
+fn subtract(a: [i32; 4], b: [i32; 4]) -> Vec<[i32; 4]> {
+    let (ax2, ay2) = (a[0] + a[2], a[1] + a[3]);
+    let x1 = a[0].max(b[0]);
+    let y1 = a[1].max(b[1]);
+    let x2 = ax2.min(b[0] + b[2]);
+    let y2 = ay2.min(b[1] + b[3]);
+    if x1 >= x2 || y1 >= y2 {
+        return vec![a];
+    }
+    [
+        [a[0], a[1], a[2], y1 - a[1]],
+        [a[0], y2, a[2], ay2 - y2],
+        [a[0], y1, x1 - a[0], y2 - y1],
+        [x2, y1, ax2 - x2, y2 - y1],
+    ]
+    .into_iter()
+    .filter(|r| r[2] > 0 && r[3] > 0)
+    .collect()
 }
 
 impl PaintTracker {
@@ -165,7 +176,7 @@ impl PaintTracker {
             Paint {
                 client,
                 size,
-                covered: None,
+                missing: vec![client],
                 painted: false,
             },
         );
@@ -176,7 +187,7 @@ impl PaintTracker {
     }
 
     fn reset(p: &mut Paint) {
-        p.covered = None;
+        p.missing = vec![p.client];
         p.painted = false;
     }
 
@@ -194,10 +205,11 @@ impl PaintTracker {
     /// DamageNotify with `area` relative to the frame.
     pub fn on_damage(&mut self, frame: u32, area: [i32; 4]) {
         if let Some(p) = self.frames.get_mut(&frame) {
-            let covered = p.covered.map_or(area, |c| union(c, area));
-            p.covered = Some(covered);
-            if contains(covered, p.client) {
+            p.missing = p.missing.iter().flat_map(|m| subtract(*m, area)).collect();
+            if p.missing.is_empty() {
                 p.painted = true;
+            } else if p.missing.len() > MAX_PIECES {
+                p.missing = vec![p.client];
             }
         }
     }
@@ -268,6 +280,20 @@ mod tests {
         assert!(!t.painted(7), "client area changed");
         t.forget(7);
         assert!(!t.tracked(7));
+    }
+
+    #[test]
+    fn repainted_corners_do_not_count_for_the_middle() {
+        let mut t = PaintTracker::default();
+        t.track(7, [0, 0, 800, 600], [800, 600]);
+        t.on_damage(7, [0, 0, 10, 10]);
+        t.on_damage(7, [790, 590, 10, 10]);
+        assert!(!t.painted(7), "200 of 480000 pixels drawn");
+        t.on_damage(7, [0, 0, 800, 300]);
+        t.on_damage(7, [0, 310, 800, 290]);
+        assert!(!t.painted(7), "a strip is still missing");
+        t.on_damage(7, [0, 295, 800, 20]);
+        assert!(t.painted(7));
     }
 
     #[test]

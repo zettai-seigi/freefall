@@ -383,6 +383,8 @@ def _checked(key: str, current: Any, value: Any) -> Any:
         expected, ok = "a number", isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
             value = float(value)
+            if not math.isfinite(value):
+                raise ValueError(f"config {key!r} must be a finite number, got {value!r}")
     elif isinstance(current, str):
         expected, ok = "a string", isinstance(value, str)
     elif isinstance(current, list):
@@ -440,7 +442,16 @@ def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
 
 def _coerce(current: Any, raw: str, env: str = "") -> Any:
     if isinstance(current, bool):
-        return raw.lower() in {"1", "true", "yes", "on"}
+        word = raw.strip().lower()
+        if not word:
+            return current  # set but empty: not a choice
+        if word in {"1", "true", "yes", "on"}:
+            return True
+        if word in {"0", "false", "no", "off"}:
+            return False
+        # Never a silent False: a typo would turn a safety setting off.
+        name = env or "value"
+        raise ConfigError(f"{name} must be true or false, got {raw!r}")
     if isinstance(current, int):
         try:
             return int(raw)
@@ -618,6 +629,27 @@ def load_config(
 
     cfg.kept_local = keep_local(cfg)
     return cfg
+
+
+SELF_HOSTED = ("ollama", "lmstudio", "vllm", "nemotron", "openai-compatible")
+
+
+def self_hosted_hosts(config: Config, *specs: str) -> dict[str, str]:
+    """Host of each self-hosted model server `specs` use and the config sets,
+    by vendor. The host only: a URL may carry credentials."""
+    hosts = {}
+    for spec in specs:
+        vendor, rest = split_spec(spec or "")
+        while vendor == "structured" and rest:
+            vendor, rest = split_spec(rest)
+        if vendor in SELF_HOSTED and (url := config.base_url_unchecked(vendor)):
+            try:
+                host = urlsplit(url).hostname
+            except ValueError:
+                host = None
+            if host:
+                hosts[vendor] = f"[{host}]" if ":" in host else host
+    return hosts
 
 
 def split_spec(spec: str) -> tuple[str, str]:

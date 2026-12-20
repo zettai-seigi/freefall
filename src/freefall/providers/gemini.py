@@ -141,6 +141,8 @@ class GeminiProvider:
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
                                 yield text
+                        if cand.get("finishReason"):
+                            self.timing.ended = True
                         if cand.get("finishReason") == "MAX_TOKENS":
                             self.timing.truncated = True
                     usage = ev.get("usageMetadata")
@@ -155,6 +157,7 @@ class GeminiProvider:
                 raise
             if retried and yielded:
                 self.thinking = None
+            self.timing.check_end()
             self.timing.mark_done()
             return
 

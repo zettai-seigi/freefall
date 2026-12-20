@@ -13,7 +13,9 @@ from uuid import uuid4
 
 import httpx
 
-from .structured import answers, levels, validate
+from ..config import _is_loopback
+from .base import MalformedDecision
+from .structured import answers, levels, refused, validate
 
 
 def systemone_questions(questions):
@@ -89,14 +91,21 @@ class JevDecider:
         headers = {"Authorization": f"Bearer {key}"}
         if images and not self.openrouter:
             headers["TypeSafe-Danger-Zone-Images"] = "true"
-        async with httpx.AsyncClient(timeout=30) as client:
+        # A loopback server gets its key and frames directly, never through a proxy.
+        trust_env = not _is_loopback(httpx.URL(self.base_url).host)
+        async with httpx.AsyncClient(timeout=30, trust_env=trust_env) as client:
             response = await client.post(
                 f"{self.base_url}/{path}",
                 json=body,
                 headers=headers,
             )
+            if refused(response.status_code):
+                raise MalformedDecision(f"System One answered HTTP {response.status_code}")
             response.raise_for_status()
-            return systemone_answers(questions, response.json(), self.name, start)
+            try:
+                return systemone_answers(questions, response.json(), self.name, start)
+            except (ValueError, TypeError, RecursionError):
+                raise MalformedDecision("System One sent no usable answers") from None
 
 
 def create(model, config):

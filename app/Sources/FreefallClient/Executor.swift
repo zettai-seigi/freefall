@@ -150,6 +150,29 @@ public final class Executor {
         return targetApp.flatMap { Apps.find($0)?.processIdentifier }.flatMap { ProcessIdentity.of($0) }
     }
 
+    // MARK: Stop while a command runs
+
+    private let stopLock = NSLock()
+    private var _stopping = false
+    /// A stop landed while a command runs: nothing more of it is posted.
+    var stopping: Bool {
+        stopLock.lock(); defer { stopLock.unlock() }
+        return _stopping
+    }
+    /// Any thread: the command running now posts no further event or AX
+    /// action and gives up its waits, until `resume()`.
+    public func requestStop() {
+        stopLock.lock(); defer { stopLock.unlock() }
+        _stopping = true
+    }
+    /// On the executor's queue, once the stopped command has returned.
+    public func resume() {
+        stopLock.lock(); defer { stopLock.unlock() }
+        _stopping = false
+    }
+    static let stoppedError = "stopped: the user stopped this command"
+
+    struct Stopped: Error, CustomStringConvertible { var description: String { Executor.stoppedError } }
     struct TargetLeftFront: Error {}
     /// Keys refused before they are posted; `message` is the outcome's error.
     struct RefusedKeys: Error { let message: String }
@@ -182,13 +205,20 @@ public final class Executor {
             return base == "fn" || base == "globe" ? nil : base
         })
     }
+    /// The chords these keys make: the modifiers with each other key. macOS
+    /// ignores other keys that are down, so `hold a` must not hide control+cmd+q.
+    static func chords(_ keys: [String]) -> [Set<String>] {
+        let set = chordKeys(keys)
+        let modifiers = set.intersection(["control", "cmd", "option", "shift"])
+        return set.subtracting(modifiers).map { modifiers.union([$0]) }
+    }
     /// Why these keys down together are never sent, or nil.
     static func refusedChord(_ keys: [String], appOnly: Bool) -> String? {
-        let set = chordKeys(keys)
-        if sessionChords.contains(set) { return sessionChordRefused }
-        return appOnly && appOnlyChords.contains(set) ? appOnlyChordRefused : nil
+        let made = chords(keys)
+        if made.contains(where: sessionChords.contains) { return sessionChordRefused }
+        return appOnly && made.contains(where: appOnlyChords.contains) ? appOnlyChordRefused : nil
     }
-    static func isSessionChord(_ keys: [String]) -> Bool { sessionChords.contains(chordKeys(keys)) }
+    static func isSessionChord(_ keys: [String]) -> Bool { chords(keys).contains(where: sessionChords.contains) }
     /// Keys go only to the shared app: Private Drive and Background.
     var keysStayInApp: Bool { mode == .background || (mode == .drive && targetApp != nil && restrictClicksToTarget) }
     /// cmd or control is down, so typed text would run shortcuts.
@@ -228,7 +258,9 @@ public final class Executor {
 
     // MARK: - Target resolution
 
-    public func targetPID(at point: CGPoint?) -> pid_t? {
+    /// `wait`: wait for an app a Background `open` is still launching. False
+    /// off the executor's queue (the main thread must never wait here).
+    public func targetPID(at point: CGPoint?, wait: Bool = true) -> pid_t? {
         if let name = targetApp {
             return Apps.find(name)?.processIdentifier
         }
@@ -236,6 +268,7 @@ public final class Executor {
         if let path = launchingPath {
             // A Background `open` of an app still launching: its keys wait for
             // it, and never go to the app used before or the one in front.
+            guard wait else { return runningPID(path) }
             guard let pid = waitRunning(path) else { return nil }
             launchingPath = nil
             lastPID = pid
@@ -374,6 +407,7 @@ public final class Executor {
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
+                if stopping { throw Stopped() }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
@@ -437,6 +471,7 @@ public final class Executor {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
         let app = AXNode.application(pid: pid)
+        if stopping { return fail(Self.stoppedError) }
 
         // AX first.
         switch preferAX ? cmd : .wait(ms: 0) {
@@ -628,6 +663,7 @@ public final class Executor {
         let maxPolls = max(0, Int((axTypeSettleTimeout * 1000 / 10).rounded()))
         for attempt in 0...maxPolls {
             if let after = field.readValue(), accept(after) { return after }
+            if stopping { return nil }
             if attempt < maxPolls { axTypeSleep(stepUs) }
         }
         return nil
@@ -643,6 +679,14 @@ public final class Executor {
     func axType(_ text: String, field: AXTextField, planned: [OSEvent]) -> ExecOutcome? {
         guard !text.isEmpty else { return nil }
         let before = field.isSecure ? "" : (field.readValue() ?? "")
+        if stopping { return ExecOutcome(ok: false, error: Self.stoppedError, via: "none") }
+        // The field took the text but shows it another way (a phone number or
+        // a card number gets spaces): typing it again would enter it twice.
+        func unverified() -> ExecOutcome? {
+            if stopping { return ExecOutcome(ok: false, error: Self.stoppedError, via: "none") }
+            guard let now = field.readValue(), Self.normalizeAXText(now) != Self.normalizeAXText(before) else { return nil }
+            return ExecOutcome(ok: false, error: "insert_unverified", via: "none", observed: field.summary())
+        }
         let t = clock.now()
         // 1) Replace the selection (inserts at the caret, like typing).
         if field.isSettable(kAXSelectedTextAttribute), field.set(kAXSelectedTextAttribute, text) {
@@ -654,6 +698,7 @@ public final class Executor {
                 obs["value"] = after
                 return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: obs, planned: planned)
             }
+            if let out = unverified() { return out }
         }
         // 2) Set the whole value. Empty Chromium/Electron `contenteditable`
         // fields report `"\n"` as their empty-block sentinel; drop it so we do
@@ -668,6 +713,7 @@ public final class Executor {
                 obs["value"] = after
                 return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: obs, planned: planned)
             }
+            if let out = unverified() { return out }
         }
         return nil
     }
@@ -863,10 +909,15 @@ public final class Executor {
         return ExecOutcome(ok: true, via: "clipboard", postedAt: t, observed: ["copied": "picture"])
     }
 
-    /// The running process for an app bundle path. Replaceable in tests.
+    /// The running process for an app bundle path. Safari runs from a
+    /// cryptex, not from /Applications/Safari.app: when no path matches, the
+    /// bundle id does. Replaceable in tests.
     public var runningPID: (String) -> pid_t? = { path in
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let running = NSWorkspace.shared.runningApplications
+        if let app = running.first(where: { $0.bundleURL?.resolvingSymlinksInPath() == url }) { return app.processIdentifier }
+        guard let id = Bundle(url: url)?.bundleIdentifier else { return nil }
+        return running.first { $0.bundleIdentifier == id }?.processIdentifier
     }
 
     /// The app a Background `open` launched that was not in the running list
@@ -880,7 +931,7 @@ public final class Executor {
         let deadline = Date().addingTimeInterval(launchWait)
         while true {
             if let pid = runningPID(path) { return pid }
-            if Date() >= deadline { return nil }
+            if stopping || Date() >= deadline { return nil }
             usleep(50_000)
         }
     }
@@ -932,12 +983,13 @@ public final class Executor {
         let t = clock.now()
 
         func focus() -> Bool {
-            guard node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
+            guard !stopping, node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
             lastFocused = node
             return true
         }
         // The pixel path at the element's centre, for elements without the AX action.
         func atCenter(_ c: Command) -> ExecOutcome {
+            if stopping { return fail(Self.stoppedError) }
             if axOnly { return Self.axFocusFailed }
             guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
                 return fail("no_frame_mapping")
@@ -952,7 +1004,7 @@ public final class Executor {
         case .pressElement:
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
-            } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
+            } else if node.actions.contains(kAXPressAction), !stopping, node.perform(kAXPressAction) {
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
             }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
@@ -1019,7 +1071,7 @@ public final class Executor {
         let deadline = Date().addingTimeInterval(frontmostWait)
         while true {
             if frontmostPID() == pid { return true }
-            if !(Date() < deadline) { return false }  // `<` only: see #1167
+            if stopping || !(Date() < deadline) { return false }  // `<` only: see #1167
             usleep(20_000)
         }
     }

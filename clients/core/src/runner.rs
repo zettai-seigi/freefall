@@ -205,6 +205,7 @@ pub fn run_with_output(
     mut hooks: RunHooks,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
+    let mut output = |line: String| output(printable(&line));
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
@@ -243,7 +244,8 @@ pub fn run_with_output(
     } else {
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
-    output(disclosure::line(&created, &disclosure::env_base_url));
+    let base_url = disclosure::base_url(&created);
+    output(disclosure::line(&created, &base_url));
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
@@ -255,7 +257,7 @@ pub fn run_with_output(
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
-        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
+        let mut recipients = disclosure::recipients(&created, &base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
     }
@@ -301,6 +303,21 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// `line` without control characters except line breaks and tabs. Replies and
+/// errors carry model and app text: an escape sequence in them could rewrite
+/// the terminal or set the clipboard.
+fn printable(line: &str) -> String {
+    line.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -373,6 +390,14 @@ fn wait_for_task<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printed_lines_carry_no_terminal_escapes() {
+        assert_eq!(
+            printable("ok\x1b]52;c;cm0=\x07 a\tb\nc\r\u{9b}2J \u{e9}"),
+            "ok\u{FFFD}]52;c;cm0=\u{FFFD} a\tb\nc\u{FFFD}\u{FFFD}2J \u{e9}"
+        );
+    }
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {

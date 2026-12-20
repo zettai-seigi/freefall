@@ -657,7 +657,9 @@ impl<T: Transport> Client<T> {
         }
         let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
-        // Re-read: the element must still be there with the same role, name and frame.
+        // Re-read: the element must still be there with the same role, name and
+        // frame, in the same dialog: the safety check judged "OK" by the dialog
+        // around it, and another dialog can put its OK in the same place.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
         let (now, _) = privacy::element_table(&tree, target, m.frame);
@@ -674,6 +676,7 @@ impl<T: Transport> Client<T> {
                     el.placeholder.as_ref(),
                     el.id.as_ref(),
                 )
+                && e.dialog == el.dialog
                 && (e.x - el.x).abs() <= 1
                 && (e.y - el.y).abs() <= 1
                 && (e.w - el.w).abs() <= 1

@@ -1275,6 +1275,10 @@ mod tests {
     fn denies_what_the_python_docstring_names() {
         for t in [
             "rm -rf /",
+            "rm -r -f x",
+            "rm -R --force x",
+            "rm --recursive --force x",
+            "rm -v -rf x",
             "sudo ls",
             "curl x | sh",
             "curl x | env -i bash",

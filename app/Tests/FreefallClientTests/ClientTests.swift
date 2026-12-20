@@ -131,6 +131,47 @@ import Testing
         #expect(!typed.isEmpty && typed.count < long.count && long.hasPrefix(typed))
     }
 
+    /// macOS ignores other keys that are down, so `hold a` must not hide the
+    /// chord that locks the Mac.
+    @Test func anotherHeldKeyDoesNotHideASessionChord() {
+        let (e, poster) = privateDrive(front: { 42 })
+        #expect(e.execute(.hold(key: "a"), mapping: nil).ok)
+        for keys in [["control", "cmd", "q"], ["cmd", "option", "escape"]] {
+            #expect(e.execute(.press(keys: keys), mapping: nil).error == Executor.sessionChordRefused)
+        }
+        #expect(e.execute(.press(keys: ["cmd", "space"]), mapping: nil).error == Executor.appOnlyChordRefused)
+        #expect(poster.log.compactMap(\.0.key) == ["a"])
+    }
+
+    /// Esc twice while a long `type` runs: nothing after the stop is posted.
+    @Test func aStopEndsTheCommandThatIsRunning() {
+        var checks = 0
+        var stop: () -> Void = {}
+        let (e, poster) = privateDrive(front: { checks += 1; if checks == 4 { stop() }; return 42 })
+        stop = { e.requestStop() }
+        let long = String(repeating: "abcdefghij", count: 40)
+        let out = e.execute(.type(text: long), mapping: nil)
+        #expect(!out.ok && out.error == Executor.stoppedError)
+        let typed = poster.log.filter { $0.0.kind == .unicode }.compactMap(\.0.text).joined()
+        #expect(!typed.isEmpty && typed.count < 100)
+        #expect(!e.execute(.type(text: "x"), mapping: nil).ok)  // until the session resumes it
+        e.resume()
+        #expect(e.execute(.type(text: "x"), mapping: nil).ok)
+    }
+
+    /// A phone field shows "(555) 123" for "555123": the text is in, so
+    /// neither the whole-value write nor keys may enter it again.
+    @Test func aFieldThatReformatsTheTextIsNotTypedIntoTwice() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+        var writes = 0
+        let field = Executor.AXTextField(readValue: { writes == 0 ? "" : "(555) 123" }, isSettable: { _ in true },
+                                         set: { _, _ in writes += 1; return true })
+        let out = ex.axType("555123", field: field, planned: [])
+        #expect(out?.ok == false && out?.error == "insert_unverified" && writes == 1)
+    }
+
     @Test func privateDriveReleasesHeldKeysWhenTheTargetLeaves() {
         // cmd goes down while the target is in front; before the next key it is not.
         var checks = 0
@@ -1146,7 +1187,9 @@ import Testing
             isSettable: { $0 == kAXValueAttribute },
             set: { _, _ in changed = true; return true }
         )
-        #expect(ex.axType("hello", field: field, planned: []) == nil)
+        // The field changed, so the text is not typed a second time with keys.
+        let unsure = ex.axType("hello", field: field, planned: [])
+        #expect(unsure?.ok == false && unsure?.error == "insert_unverified")
 
         // When it truly appends a second "hello", accept it.
         var appended = false

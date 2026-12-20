@@ -220,7 +220,7 @@ class DexterPointer:
     async def _open(self):
         if self._connect is not None:
             return await self._connect(self.url)
-        from websockets.asyncio.client import connect
+        from ..providers._ws import connect
 
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else None
         return await connect(

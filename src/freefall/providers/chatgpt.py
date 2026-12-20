@@ -836,7 +836,14 @@ class ChatGPTProvider:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
                 turn_params["effort"] = self.effort
-            turn = await client.request("turn/start", turn_params)
+            # Shielded: cancelled before the turn id arrives, the request still
+            # finishes, so the turn can be stopped instead of running on.
+            start = asyncio.ensure_future(client.request("turn/start", turn_params))
+            try:
+                turn = await asyncio.shield(start)
+            except asyncio.CancelledError:
+                start.add_done_callback(lambda t: self._interrupt_started(client, thread_id, t))
+                raise
             turn_id = str(((turn or {}).get("turn") or {}).get("id") or "")
             self.timing.mark_headers()
             # A deadline per read, never around the yields below: those would
@@ -932,14 +939,27 @@ class ChatGPTProvider:
             if turn_id and not finished and not client.closed:
                 # Stopped (Esc twice, a new utterance, an error): stop Codex too.
                 # Fire and forget, so cancellation is never held up.
-                try:
-                    task = asyncio.ensure_future(
-                        client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
-                    )
-                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                except RuntimeError:
-                    pass  # the event loop is already shutting down
+                self._interrupt(client, thread_id, turn_id)
             self.timing.mark_done()
+
+    @staticmethod
+    def _interrupt(client: CodexClient, thread_id: str, turn_id: str) -> None:
+        try:
+            task = asyncio.ensure_future(
+                client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
+            )
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        except RuntimeError:
+            pass  # the event loop is already shutting down
+
+    @classmethod
+    def _interrupt_started(cls, client: CodexClient, thread_id: str, start: asyncio.Future) -> None:
+        """A turn/start that answered after its stream was cancelled."""
+        if start.cancelled() or start.exception() is not None or client.closed:
+            return
+        turn_id = str(((start.result() or {}).get("turn") or {}).get("id") or "")
+        if turn_id:
+            cls._interrupt(client, thread_id, turn_id)
 
     @staticmethod
     async def _deny(client: CodexClient, msg: dict) -> None:

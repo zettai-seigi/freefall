@@ -13,7 +13,16 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    describe_command,
+    parse_line,
+    quote,
+)
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
@@ -258,6 +267,14 @@ def scripted(spec: str | None) -> bool:
     return (spec or "").partition(":")[0].strip().lower() in SCRIPTED_VENDORS
 
 
+def wire_line(cmd) -> str:
+    """The line as sent. The client parses it again, and Swift trims other
+    characters than Python (not \\r, but U+200B): a `type` line spells out
+    exactly the text the gate judged, or `type "ok\\nbye"` followed by a
+    U+200B types a Return nobody was asked about."""
+    return f"type {quote(cmd.args['text'])}" if cmd.verb == "type" else cmd.raw
+
+
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
         super().__init__(DryRunBackend(), session.clock)
@@ -294,7 +311,7 @@ class WireSink(Executor):
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
-            line=cmd.raw,
+            line=wire_line(cmd),
             seq=frame.seq,
             frame_seq=frame.seq,
             mode=s.mode,
@@ -379,6 +396,8 @@ RECOVERY_HINTS = {
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
+    "insert_unverified": "the text went into the field, but the field now shows it differently (it may format "
+    "what it gets). Look at the screenshot before typing again: typing the same text again would enter it twice.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
@@ -442,6 +461,12 @@ class SessionBrain(Brain):
         s = self.executor.s
         return bool(s.target_app) and (s.mode == "background" or bool(s.private_capture))
 
+    def keys_follow_pointer(self):
+        """Background mode without a target app: the Mac client sends keys to
+        the app last pointed at (`Executor.targetPID`)."""
+        s = self.executor.s
+        return s.mode == "background" and not s.target_app
+
     async def front_bundle(self):
         """The bundle id the client reports for the app input goes to
         (client.state `frontmost_bundle`: in Private mode the target's, only
@@ -490,6 +515,11 @@ class SessionBrain(Brain):
         if after < getattr(s, "focus_moved_serial", 0) or after > s.serial:
             # Older than the last focus move, or naming a command this
             # session never sent (c_999999999999): not a report to trust.
+            return None
+        if self.keys_follow_pointer() and (after != s.serial or not isinstance(s.state.get("frontmost_bundle"), str)):
+            # The focus is the front app's. The client names that app's bundle
+            # only while keys go to it: without it, or when a line ran since,
+            # Return may land in a chat behind the search field reported here.
             return None
         role, title, context = (_clean_text(f.get(k)) for k in ("role", "title", "context"))
         if not role:

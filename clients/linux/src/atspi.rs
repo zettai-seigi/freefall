@@ -219,6 +219,18 @@ pub struct Listed {
     pub obj: ObjRef,
 }
 
+/// InsertText's `length` as the app's toolkit counts it. GTK and the other ATK
+/// toolkits take bytes, so a character count cut "h\u{e9}llo" short; Qt takes
+/// UTF-16 units.
+pub fn insert_length(toolkit: &str, text: &str) -> i32 {
+    let n = if toolkit.to_ascii_lowercase().starts_with("qt") {
+        text.encode_utf16().count()
+    } else {
+        text.len()
+    };
+    n as i32
+}
+
 /// Screen extents to pixels of a frame that shows `region` at `frame` size.
 pub fn to_frame(e: [i32; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
     let sx = frame[0] as f64 / region[2];
@@ -398,6 +410,15 @@ pub mod tests {
         let names = ["toggle", "click"];
         let untranslated = |i: i32| names.get(i as usize).map(|n| n.to_string());
         assert_eq!(press_action_index(2, &localized, untranslated, &PRESS_ACTIONS), Some(1));
+    }
+
+    #[test]
+    fn inserted_text_is_measured_the_way_the_toolkit_counts() {
+        assert_eq!(insert_length("gtk", "hello"), 5);
+        assert_eq!(insert_length("gtk", "h\u{e9}llo"), 6);
+        assert_eq!(insert_length("", "\u{65e5}\u{672c}"), 6);
+        assert_eq!(insert_length("Qt", "\u{65e5}\u{672c}"), 2);
+        assert_eq!(insert_length("Qt", "\u{1f600}"), 2);
     }
 
     #[test]
