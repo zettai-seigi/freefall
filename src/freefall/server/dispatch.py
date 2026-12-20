@@ -3,6 +3,7 @@
 import base64
 import math
 import os
+import re
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -267,12 +268,20 @@ def scripted(spec: str | None) -> bool:
     return (spec or "").partition(":")[0].strip().lower() in SCRIPTED_VENDORS
 
 
+_BARE_COUNT = re.compile(r"\b(left|right|middle)[\s,]+([1-3])(?![^\s,])", re.IGNORECASE)
+
+
 def wire_line(cmd) -> str:
     """The line as sent. The client parses it again, and Swift trims other
     characters than Python (not \\r, but U+200B): a `type` line spells out
     exactly the text the gate judged, or `type "ok\\nbye"` followed by a
-    U+200B types a Return nobody was asked about."""
-    return f"type {quote(cmd.args['text'])}" if cmd.verb == "type" else cmd.raw
+    U+200B types a Return nobody was asked about. Clients know a click's
+    count only as `x2`, not the bare `2` the parser also takes."""
+    if cmd.verb == "type":
+        return f"type {quote(cmd.args['text'])}"
+    if cmd.verb == "click":
+        return _BARE_COUNT.sub(r"\1 x\2", cmd.raw)
+    return cmd.raw
 
 
 class WireSink(Executor):

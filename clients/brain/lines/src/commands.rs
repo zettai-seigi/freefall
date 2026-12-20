@@ -598,10 +598,17 @@ pub fn parse_line(
                 "left".to_string()
             };
             let mut count = 1;
+            let mut after_button = false;
             for t in &tokens[2..] {
                 let tl = lower(t);
-                if ["left", "right", "middle"].contains(&tl.as_str()) {
+                // `left 1` for `left x1`, only right after a button: a bare
+                // number after Y may be a third coordinate.
+                let bare_count = after_button && ["1", "2", "3"].contains(&tl.as_str());
+                after_button = ["left", "right", "middle"].contains(&tl.as_str());
+                if after_button {
                     button = tl;
+                } else if bare_count {
+                    count = text::int(&tl).unwrap_or(0);
                 } else if r.click_count.is_full(&tl) {
                     count = text::int(suffix(&tl, 1)).unwrap_or(0);
                 } else {
@@ -912,6 +919,34 @@ impl LineParser {
                 self.count += 1;
                 vec![p]
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_click_count_needs_a_button_before_it() {
+        let parse = |line| parse_line(line, Some(1280), Some(832), 0, None, false);
+        for (line, count) in [
+            ("click 775 780 left 1", 1),
+            ("click 775, 780, RIGHT, 2", 2),
+            ("click 775 780 left x2", 2),
+        ] {
+            match parse(line) {
+                Some(Parsed::Command(c)) => assert_eq!((c.verb.as_str(), c.int("count")), ("click", count), "{line}"),
+                other => panic!("{line}: {other:?}"),
+            }
+        }
+        for line in [
+            "click 10 20 3",
+            "click 10 20 30 40",
+            "click 10 20 left 4",
+            "click 10 20 left 1 2",
+        ] {
+            assert!(matches!(parse(line), Some(Parsed::Rejected(_))), "{line}");
         }
     }
 }

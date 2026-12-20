@@ -16,7 +16,7 @@ import pytest
 from freefall.brain.loop import Printer
 from freefall.capture import backends
 from freefall.clock import SessionClock
-from freefall.commands import Command, parse_line
+from freefall.commands import Command, Rejected, parse_line
 from freefall.config import Config, ConfigError, load_config, self_hosted_hosts
 from freefall.decide.base import MalformedDecision, Question
 from freefall.decide.structured import StructuredDecider
@@ -381,3 +381,22 @@ def test_a_long_control_request_is_read_whole(monkeypatch):
             return reply
 
     assert b"200000" in asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "line, count, sent",
+    [
+        ("click 775 780 left 1", 1, "click 775 780 left x1"),
+        ("click 775, 780, RIGHT, 2", 2, "click 775, 780, RIGHT x2"),
+        ("click 775 780 left x2", 2, "click 775 780 left x2"),
+        ("click 775 780", 1, "click 775 780"),
+    ],
+)
+def test_a_bare_click_count_after_the_button_is_taken(line, count, sent):
+    cmd = parse_line(line, width=1280, height=832)
+    assert (cmd.verb, cmd.args["count"], wire_line(cmd)) == ("click", count, sent)
+
+
+@pytest.mark.parametrize("line", ["click 10 20 3", "click 10 20 30 40", "click 10 20 left 4", "click 10 20 left 1 2"])
+def test_a_stray_number_in_a_click_is_still_refused(line):
+    assert isinstance(parse_line(line, width=1280, height=832), Rejected)

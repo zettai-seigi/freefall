@@ -454,12 +454,17 @@ def parse_line(
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
         button = "right" if verb_raw in {"rightclick", "right_click"} else "left"
         count = 1
+        after_button = False
         for t in tokens[2:]:
             tl = t.lower()
-            if tl in {"left", "right", "middle"}:
+            # Local models write `left 1` for `left x1`. Only right after a
+            # button: a bare number after Y may be a third coordinate.
+            bare_count = after_button and tl in {"1", "2", "3"}
+            after_button = tl in {"left", "right", "middle"}
+            if after_button:
                 button = tl
-            elif re.fullmatch(r"x[1-3]", tl):
-                count = int(tl[1:])
+            elif bare_count or re.fullmatch(r"x[1-3]", tl):
+                count = int(tl[-1])
             else:
                 return bad(f"unknown click option {t!r}")
         if not 1 <= count <= 3:
